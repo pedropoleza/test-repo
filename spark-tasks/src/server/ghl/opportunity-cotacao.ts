@@ -26,6 +26,7 @@ import {
 import { ghlContactUrl, ghlDashboardUrl } from "~/lib/ghl-app";
 import { seedTitleForType, PROPOSAL_TASK_TYPE } from "~/lib/task-types";
 import { ensureCotacaoStage } from "~/server/cotacao-stage";
+import { waConfiguredFor, getContactCotacaoData } from "./pit";
 import { routedBoard } from "./routing";
 
 export type OppCotacaoInput = {
@@ -191,13 +192,41 @@ export async function createCotacaoTaskFromOpp(
     return { created: false, reason: "stage_not_matched" };
   }
 
-  const leadName = (input.name ?? "").trim();
-  const assignee = FIXED_ASSIGNEE ?? (input.assignedTo?.trim() || null);
+  // Enrich the client data straight from the contact in GHL (by field key), so
+  // the task fills reliably regardless of the webhook body's merge-field
+  // mapping. Falls back to the webhook payload values if the lookup fails.
+  let data = input;
+  if (input.contactId && waConfiguredFor(input.locationId)) {
+    try {
+      const e = await getContactCotacaoData(input.locationId, input.contactId);
+      data = {
+        ...input,
+        note: null, // compose from the enriched fields, not a payload note
+        name: input.name || e.name,
+        clienteEstado: e.clienteEstado ?? input.clienteEstado ?? null,
+        dateOfBirth: e.dateOfBirth ?? input.dateOfBirth ?? null,
+        fumante: e.fumante ?? input.fumante ?? null,
+        indicacao: e.indicacao ?? input.indicacao ?? null,
+        estadoCivil: e.estadoCivil ?? input.estadoCivil ?? null,
+        conjuge: e.conjuge ?? input.conjuge ?? null,
+        medicamentos: e.medicamentos ?? input.medicamentos ?? null,
+      };
+    } catch (err) {
+      console.warn(
+        `[opp-cotacao] contact enrich failed for ${input.contactId}: ${
+          err instanceof Error ? err.message : "unknown"
+        }`,
+      );
+    }
+  }
+
+  const leadName = (data.name ?? "").trim();
+  const assignee = FIXED_ASSIGNEE ?? (data.assignedTo?.trim() || null);
   // Stable dedup marker: prefer the opportunity id, else the contact id.
-  const marker = input.opportunityId
-    ? `cotacao-opp:${input.opportunityId}`
-    : input.contactId
-      ? `cotacao-opp:c:${input.contactId}`
+  const marker = data.opportunityId
+    ? `cotacao-opp:${data.opportunityId}`
+    : data.contactId
+      ? `cotacao-opp:c:${data.contactId}`
       : null;
 
   const result = await scoped(input.locationId, async (tx) => {
@@ -246,11 +275,11 @@ export async function createCotacaoTaskFromOpp(
         locationId: input.locationId,
         boardId: board.id,
         title,
-        note: buildCotacaoNote(input),
+        note: buildCotacaoNote(data),
         status,
         color: "blue",
         priority: "high",
-        contactId: input.contactId ?? null,
+        contactId: data.contactId ?? null,
         position: count,
         createdBy: "opportunity",
         source: "native",

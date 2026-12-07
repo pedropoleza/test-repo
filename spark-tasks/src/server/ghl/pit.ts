@@ -41,6 +41,119 @@ async function readError(res: Response): Promise<string> {
   return `ghl_${res.status}: ${t.slice(0, 200)}`;
 }
 
+// ---------------------------------------------------------------------------
+// Contact custom-field enrichment (for the cotação note)
+// ---------------------------------------------------------------------------
+
+/** Cache of a location's contact custom-field definitions: field id -> key. */
+const fieldDefsCache = new Map<string, { at: number; defs: Map<string, string> }>();
+const FIELD_DEFS_TTL = 10 * 60_000;
+
+async function contactFieldKeys(locationId: string): Promise<Map<string, string>> {
+  const hit = fieldDefsCache.get(locationId);
+  if (hit && Date.now() - hit.at < FIELD_DEFS_TTL) return hit.defs;
+  const res = await fetch(
+    `${GHL}/locations/${encodeURIComponent(locationId)}/customFields?model=contact`,
+    { headers: authHeaders() },
+  );
+  if (!res.ok) throw new Error(await readError(res));
+  const data = (await res.json()) as {
+    customFields?: Array<{ id?: string; fieldKey?: string }>;
+  };
+  const defs = new Map<string, string>();
+  for (const f of data.customFields ?? []) {
+    if (f.id && f.fieldKey) defs.set(f.id, f.fieldKey);
+  }
+  fieldDefsCache.set(locationId, { at: Date.now(), defs });
+  return defs;
+}
+
+function asStr(v: unknown): string | null {
+  if (v == null) return null;
+  if (Array.isArray(v)) {
+    const j = v.map((x) => (typeof x === "string" ? x : String(x))).join(", ");
+    return j.trim() || null;
+  }
+  if (typeof v === "string") return v.trim() || null;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  return null;
+}
+
+/** Normalize a date-ish value to DD/MM/YYYY when possible. */
+function fmtDate(v: string | null): string | null {
+  if (!v) return null;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(v);
+  if (iso) return `${iso[3]}/${iso[2]}/${iso[1]}`;
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? v : d.toLocaleDateString("pt-BR");
+}
+
+export type CotacaoContactData = {
+  name: string | null;
+  clienteEstado: string | null;
+  dateOfBirth: string | null;
+  fumante: string | null;
+  indicacao: string | null;
+  estadoCivil: string | null;
+  conjuge: string | null;
+  medicamentos: string | null;
+};
+
+/**
+ * Read a contact's cotação-relevant fields straight from GHL (by field key), so
+ * the task is filled reliably without depending on fragile merge-field mapping
+ * in the webhook body. Values absent on the contact come back null.
+ */
+export async function getContactCotacaoData(
+  locationId: string,
+  contactId: string,
+): Promise<CotacaoContactData> {
+  const defs = await contactFieldKeys(locationId);
+  const res = await fetch(`${GHL}/contacts/${encodeURIComponent(contactId)}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  const data = (await res.json()) as { contact?: Record<string, unknown> };
+  const c = data.contact ?? {};
+
+  const byKey = new Map<string, string>();
+  const cfs = (c.customFields as Array<{ id?: string; value?: unknown }>) ?? [];
+  for (const f of cfs) {
+    const key = f.id ? defs.get(f.id) : undefined;
+    const val = asStr(f.value);
+    if (key && val) byKey.set(key, val);
+  }
+  const find = (...keys: string[]): string | null => {
+    for (const k of keys) {
+      const v = byKey.get(k);
+      if (v) return v;
+    }
+    return null;
+  };
+  let conjuge: string | null = null;
+  for (const [k, v] of byKey) {
+    if (/cnjuge|conjuge/.test(k)) {
+      conjuge = v;
+      break;
+    }
+  }
+  const name =
+    asStr(c.contactName) ||
+    [asStr(c.firstName), asStr(c.lastName)].filter(Boolean).join(" ").trim() ||
+    null;
+  const dob = asStr(c.dateOfBirth) || find("contact.date_of_birth");
+  return {
+    name,
+    clienteEstado: find("contact.us_state"),
+    dateOfBirth: fmtDate(dob),
+    fumante: find("contact.fumante"),
+    indicacao: find("contact.indicao", "contact.indicacao"),
+    estadoCivil: find("contact.estado_civil"),
+    conjuge,
+    medicamentos: find("contact.uso_de_medicamentos"),
+  };
+}
+
 /** The phone saved on a GHL user's profile (E.164), or null. */
 export async function getUserPhone(userId: string): Promise<string | null> {
   const res = await fetch(`${GHL}/users/${encodeURIComponent(userId)}`, {

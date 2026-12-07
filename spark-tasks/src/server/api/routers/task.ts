@@ -132,17 +132,32 @@ async function notifyAssigned(
   }
 }
 
-/** Renumber a column 0..n-1 (only writes rows whose position changed). */
+/**
+ * Renumber a column 0..n-1 (only writes rows whose position changed) in a
+ * SINGLE statement. Columns can hold hundreds of tasks; issuing one UPDATE per
+ * row made `move` do hundreds of sequential round-trips inside one transaction,
+ * which on large boards hit the function timeout and rolled the whole move back
+ * (the card appeared to revert). One `UPDATE ... FROM (VALUES ...)` fixes that.
+ */
 async function renumber(
   db: Db,
   ordered: Array<{ id: string; position: number }>,
 ) {
+  const changed: Array<{ id: string; pos: number }> = [];
   for (let i = 0; i < ordered.length; i++) {
-    const t = ordered[i]!;
-    if (t.position !== i) {
-      await db.update(tasks).set({ position: i }).where(eq(tasks.id, t.id));
-    }
+    if (ordered[i]!.position !== i) changed.push({ id: ordered[i]!.id, pos: i });
   }
+  if (!changed.length) return;
+  const rows = sql.join(
+    changed.map((c) => sql`(${c.id}::uuid, ${c.pos}::int)`),
+    sql`, `,
+  );
+  await db.execute(sql`
+    update ${tasks} as t
+    set position = v.pos
+    from (values ${rows}) as v(id, pos)
+    where t.id = v.id
+  `);
 }
 
 export const taskRouter = createTRPCRouter({

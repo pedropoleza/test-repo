@@ -196,6 +196,20 @@ export function Board() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [taskList.data, doneIds]);
 
+  // Auto-archive long-completed tasks once per session, so boards stay clean.
+  const autoArchive = api.task.autoArchiveOld.useMutation({
+    onSuccess: (r) => {
+      if (r.archived) void utils.task.list.invalidate();
+    },
+  });
+  const autoArchiveRan = useRef(false);
+  useEffect(() => {
+    if (autoArchiveRan.current || !taskList.data) return;
+    autoArchiveRan.current = true;
+    autoArchive.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taskList.data]);
+
   const invalidateBoards = { onSettled: () => utils.board.list.invalidate() };
   const renameBoard = api.board.rename.useMutation(invalidateBoards);
   const setStages = api.board.setStages.useMutation({

@@ -28,13 +28,17 @@ export async function GET(req: NextRequest) {
   if (!loc) return NextResponse.json({ error: "missing_loc" }, { status: 400 });
   const enabled = req.nextUrl.searchParams.get("enabled") !== "false";
 
-  await db
-    .insert(locationSettings)
-    .values({ locationId: loc, ghlSyncEnabled: enabled })
-    .onConflictDoUpdate({
-      target: locationSettings.locationId,
-      set: { ghlSyncEnabled: enabled, updatedAt: sql`now()` },
-    });
+  // RLS-scoped (location_settings is location-scoped), same as the tRPC toggle.
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`select set_config('app.location_id', ${loc}, true)`);
+    await tx
+      .insert(locationSettings)
+      .values({ locationId: loc, ghlSyncEnabled: enabled })
+      .onConflictDoUpdate({
+        target: locationSettings.locationId,
+        set: { ghlSyncEnabled: enabled, updatedAt: sql`now()` },
+      });
+  });
 
   return NextResponse.json({ ok: true, loc, ghlSyncEnabled: enabled });
 }

@@ -19,6 +19,7 @@ import {
 import { runContactWriteback } from "~/server/ghl/writeback";
 import { locationRequiresOwner } from "~/server/config";
 import { ensureCotacaoStage } from "~/server/cotacao-stage";
+import { autoArchiveLocation } from "~/server/auto-archive";
 import { PROPOSAL_TASK_TYPE } from "~/lib/task-types";
 import { waConfiguredFor, sendTaskPdfToConfiguredUser } from "~/server/ghl/pit";
 import {
@@ -391,6 +392,15 @@ export const taskRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) => {
       return resyncGhlTasks(ctx.locationId, input.ids);
     }),
+
+  /**
+   * Archive completed tasks that have sat in a done stage longer than the
+   * window, so boards don't pile up with finished work. Called by the board on
+   * load for the viewer's location (RLS-scoped). Reversible (unarchive).
+   */
+  autoArchiveOld: locationProcedure.mutation(async ({ ctx }) => {
+    return autoArchiveLocation(ctx.db, ctx.locationId);
+  }),
 
   update: locationProcedure
     .input(

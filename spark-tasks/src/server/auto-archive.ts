@@ -3,8 +3,12 @@
  *
  * A task sitting in a DONE stage for longer than the window is moved to the
  * Archived folder (archivedAt set). Recent completions stay visible in the Done
- * column; only older ones are tucked away. Reversible (unarchive). The window
- * is AUTO_ARCHIVE_DONE_DAYS (default 7). Runs daily via cron.
+ * column; only older ones are tucked away. Reversible (unarchive). The window is
+ * AUTO_ARCHIVE_DONE_DAYS (default 7).
+ *
+ * Runs per-location (the board triggers it on load for the viewer's location),
+ * which keeps it RLS-scoped — a global sweep can't read boards without an
+ * app.location_id context.
  */
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "~/server/db";
@@ -15,68 +19,46 @@ export function autoArchiveWindowDays(): number {
   return Number.isFinite(n) && n > 0 ? n : 7;
 }
 
-async function scoped<T>(locationId: string, fn: (tx: typeof db) => Promise<T>) {
-  return db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select set_config('app.location_id', ${locationId}, true)`,
-    );
-    return fn(tx as unknown as typeof db);
-  });
-}
+/** Minimal db/tx surface this helper needs (satisfied by ctx.db and txns). */
+type DbLike = { select: (typeof db)["select"]; update: (typeof db)["update"] };
 
 /**
- * Archive done-stage tasks older than `windowDays` across every location.
- * Returns how many tasks were archived and how many locations were scanned.
+ * Archive done-stage tasks older than `windowDays` for one location. Must run in
+ * an RLS-scoped transaction (app.location_id set), i.e. from a locationProcedure
+ * whose ctx.db already scopes the session.
  */
-export async function autoArchiveCompleted(
+export async function autoArchiveLocation(
+  scopedDb: DbLike,
+  locationId: string,
   windowDays = autoArchiveWindowDays(),
-): Promise<{ locations: number; archived: number }> {
-  const locs = await db
-    .selectDistinct({ locationId: boards.locationId })
-    .from(boards);
-
+): Promise<{ archived: number }> {
+  const bs = await scopedDb
+    .select({ id: boards.id, stages: boards.stages })
+    .from(boards)
+    .where(eq(boards.locationId, locationId));
   let archived = 0;
-  for (const { locationId } of locs) {
-    try {
-      const n = await scoped(locationId, async (tx) => {
-        const bs = await tx
-          .select({ id: boards.id, stages: boards.stages })
-          .from(boards)
-          .where(eq(boards.locationId, locationId));
-        let count = 0;
-        for (const b of bs) {
-          const doneIds = b.stages.filter((s) => s.isDone).map((s) => s.id);
-          const ids = doneIds.length
-            ? doneIds
-            : b.stages.length
-              ? [b.stages[b.stages.length - 1]!.id]
-              : [];
-          if (!ids.length) continue;
-          const rows = await tx
-            .update(tasks)
-            .set({ archivedAt: sql`now()` })
-            .where(
-              and(
-                eq(tasks.locationId, locationId),
-                eq(tasks.boardId, b.id),
-                inArray(tasks.status, ids),
-                isNull(tasks.archivedAt),
-                sql`${tasks.updatedAt} < now() - make_interval(days => ${windowDays})`,
-              ),
-            )
-            .returning({ id: tasks.id });
-          count += rows.length;
-        }
-        return count;
-      });
-      archived += n;
-    } catch (err) {
-      console.warn(
-        `[auto-archive] failed for ${locationId}: ${
-          err instanceof Error ? err.message : "unknown"
-        }`,
-      );
-    }
+  for (const b of bs) {
+    const doneIds = b.stages.filter((s) => s.isDone).map((s) => s.id);
+    const ids = doneIds.length
+      ? doneIds
+      : b.stages.length
+        ? [b.stages[b.stages.length - 1]!.id]
+        : [];
+    if (!ids.length) continue;
+    const rows = await scopedDb
+      .update(tasks)
+      .set({ archivedAt: sql`now()` })
+      .where(
+        and(
+          eq(tasks.locationId, locationId),
+          eq(tasks.boardId, b.id),
+          inArray(tasks.status, ids),
+          isNull(tasks.archivedAt),
+          sql`${tasks.updatedAt} < now() - make_interval(days => ${windowDays})`,
+        ),
+      )
+      .returning({ id: tasks.id });
+    archived += rows.length;
   }
-  return { locations: locs.length, archived };
+  return { archived };
 }

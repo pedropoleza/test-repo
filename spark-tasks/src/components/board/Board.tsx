@@ -10,7 +10,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { DragDropContext, type DropResult } from "@hello-pangea/dnd";
 import { api } from "~/trpc/react";
 import type { Stage, TaskColor } from "~/server/db/schema";
-import { PRIORITY_META, doneStageIds, slugStageId } from "./palette";
+import { PRIORITY_META, doneStageIds, isOverdue, slugStageId } from "./palette";
 import { Column, type StagePatch } from "./Column";
 import { ListView } from "./ListView";
 import { BulkBar } from "./BulkBar";
@@ -167,6 +167,34 @@ export function Board() {
   const quickCreate = api.task.create.useMutation({
     onSettled: () => utils.task.list.invalidate(),
   });
+
+  // Self-heal stale GHL mirrors: a task rescheduled in GHL isn't pushed to us
+  // (no task-updated webhook), so it can show a false "overdue". Re-pull the
+  // live state of the board's overdue GHL cards once, so the red clears.
+  const resyncGhl = api.task.resyncGhl.useMutation({
+    onSuccess: (r) => {
+      if (r.updated || r.archived) void utils.task.list.invalidate();
+    },
+  });
+  const resyncAttempted = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const data = taskList.data;
+    if (!data) return;
+    const ids = data
+      .filter(
+        (t) =>
+          t.source === "ghl" &&
+          !t.archivedAt &&
+          isOverdue(t.dueDate, doneIds.has(t.status)) &&
+          !resyncAttempted.current.has(t.id),
+      )
+      .slice(0, 40)
+      .map((t) => t.id);
+    if (!ids.length) return;
+    ids.forEach((id) => resyncAttempted.current.add(id));
+    resyncGhl.mutate({ ids });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taskList.data, doneIds]);
 
   const invalidateBoards = { onSettled: () => utils.board.list.invalidate() };
   const renameBoard = api.board.rename.useMutation(invalidateBoards);

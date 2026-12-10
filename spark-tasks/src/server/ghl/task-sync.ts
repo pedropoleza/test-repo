@@ -12,7 +12,7 @@
  * All DB work runs in an RLS-scoped transaction (SET LOCAL role +
  * app.location_id), same backstop as the rest of the app.
  */
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { after } from "next/server";
 import { db } from "~/server/db";
 import { sendPushToUser } from "~/server/push";
@@ -25,7 +25,7 @@ import {
   DEFAULT_STAGES,
   type Stage,
 } from "~/server/db/schema";
-import { completeGhlTask, updateGhlTask } from "./api";
+import { completeGhlTask, updateGhlTask, getContactTasks } from "./api";
 import { routedBoard } from "./routing";
 import { ghlContactUrl, ghlDashboardUrl } from "~/lib/ghl-app";
 
@@ -330,4 +330,116 @@ export async function pushTaskFields(taskId: string, locationId: string) {
       assignedTo: data.assignedTo,
     }),
   );
+}
+
+// ---------------------------------------------------------------------------
+// On-demand re-sync (fixes stale mirrors — GHL has no task-updated webhook)
+// ---------------------------------------------------------------------------
+
+/**
+ * Re-pull the live state of GHL-mirrored tasks and fix drift: a reschedule in
+ * GHL isn't pushed to us (no task-updated webhook), so a mirror can show a stale
+ * (overdue) due date while the real task was moved forward. We read each task's
+ * contact tasks from GHL and update dueDate / title / note, mark completion, or
+ * archive a mirror whose GHL task no longer exists. Grouped by contact to make
+ * one GHL call per contact. Bounded by the caller.
+ */
+export async function resyncGhlTasks(
+  locationId: string,
+  taskIds: string[],
+): Promise<{ updated: number; archived: number }> {
+  if (!taskIds.length) return { updated: 0, archived: 0 };
+  return scoped(locationId, async (tx) => {
+    const rows = await tx
+      .select({
+        id: tasks.id,
+        externalId: tasks.externalId,
+        contactId: tasks.contactId,
+        source: tasks.source,
+        boardId: tasks.boardId,
+        status: tasks.status,
+        title: tasks.title,
+        dueDate: tasks.dueDate,
+      })
+      .from(tasks)
+      .where(and(eq(tasks.locationId, locationId), inArray(tasks.id, taskIds)));
+
+    const ghlRows = rows.filter(
+      (r) => r.source === "ghl" && r.contactId && r.externalId,
+    );
+    const byContact = new Map<string, typeof ghlRows>();
+    for (const r of ghlRows) {
+      const list = byContact.get(r.contactId!) ?? [];
+      list.push(r);
+      byContact.set(r.contactId!, list);
+    }
+
+    const stagesCache = new Map<string, Stage[]>();
+    async function doneIdFor(boardId: string): Promise<string> {
+      let stages = stagesCache.get(boardId);
+      if (!stages) {
+        const [b] = await tx
+          .select({ stages: boards.stages })
+          .from(boards)
+          .where(eq(boards.id, boardId))
+          .limit(1);
+        stages = b?.stages ?? [];
+        stagesCache.set(boardId, stages);
+      }
+      return doneStageId(stages);
+    }
+
+    // Fetch every contact's tasks in parallel (reschedules are rare, so this
+    // runs seldom; parallel keeps one slow board from serializing dozens of
+    // GHL round-trips inside the transaction).
+    const fetched = await Promise.all(
+      [...byContact.keys()].map(async (cid) => {
+        try {
+          return [cid, await getContactTasks(locationId, cid)] as const;
+        } catch {
+          return [cid, null] as const;
+        }
+      }),
+    );
+    const ghlByContact = new Map(fetched);
+
+    let updated = 0;
+    let archived = 0;
+    for (const [contactId, list] of byContact) {
+      const ghlTasks = ghlByContact.get(contactId);
+      if (!ghlTasks) continue; // leave these as-is on a GHL read failure
+      const map = new Map(ghlTasks.map((t) => [t.id, t]));
+      for (const r of list) {
+        const gt = map.get(r.externalId!);
+        if (!gt) {
+          // Task no longer exists in GHL — archive the mirror.
+          await tx
+            .update(tasks)
+            .set({ archivedAt: sql`now()`, updatedAt: sql`now()` })
+            .where(eq(tasks.id, r.id));
+          archived++;
+          continue;
+        }
+        const set: Record<string, unknown> = {};
+        const due = parseDue(gt.dueDate);
+        const curMs = r.dueDate ? r.dueDate.getTime() : null;
+        const newMs = due ? due.getTime() : null;
+        if (newMs !== curMs) set.dueDate = due;
+        const title = gt.title?.trim();
+        if (title && title !== r.title) set.title = title;
+        const note = htmlToText(gt.body);
+        if (note != null) set.note = note;
+        if (gt.completed) {
+          const doneId = await doneIdFor(r.boardId);
+          if (r.status !== doneId) set.status = doneId;
+        }
+        if (Object.keys(set).length) {
+          set.updatedAt = sql`now()`;
+          await tx.update(tasks).set(set).where(eq(tasks.id, r.id));
+          updated++;
+        }
+      }
+    }
+    return { updated, archived };
+  });
 }

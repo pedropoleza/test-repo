@@ -21,7 +21,11 @@ import { locationRequiresOwner } from "~/server/config";
 import { ensureCotacaoStage } from "~/server/cotacao-stage";
 import { PROPOSAL_TASK_TYPE } from "~/lib/task-types";
 import { waConfiguredFor, sendTaskPdfToConfiguredUser } from "~/server/ghl/pit";
-import { pushTaskCompletion, pushTaskFields } from "~/server/ghl/task-sync";
+import {
+  pushTaskCompletion,
+  pushTaskFields,
+  resyncGhlTasks,
+} from "~/server/ghl/task-sync";
 import { sendPushToUser } from "~/server/push";
 import { ghlContactUrl, ghlDashboardUrl } from "~/lib/ghl-app";
 import {
@@ -375,6 +379,17 @@ export const taskRouter = createTRPCRouter({
         const reason = err instanceof Error ? err.message : "unknown";
         throw new TRPCError({ code: "BAD_REQUEST", message: reason.slice(0, 200) });
       }
+    }),
+
+  /**
+   * Re-pull live state for GHL-mirrored tasks (fixes stale due dates from a
+   * reschedule in GHL — there's no task-updated webhook). The board calls this
+   * for its overdue GHL cards so false "overdue" clears automatically.
+   */
+  resyncGhl: locationProcedure
+    .input(z.object({ ids: z.array(z.string().uuid()).min(1).max(40) }))
+    .mutation(async ({ ctx, input }) => {
+      return resyncGhlTasks(ctx.locationId, input.ids);
     }),
 
   update: locationProcedure

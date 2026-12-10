@@ -256,6 +256,30 @@ export async function updateGhlTask(
   );
 }
 
+export type GhlTask = {
+  id: string;
+  title?: string;
+  body?: string;
+  dueDate?: string;
+  completed?: boolean;
+};
+
+/**
+ * Current tasks for a contact in GHL. Used to re-sync mirror tasks when they
+ * drift (GHL has no task-updated webhook, so a reschedule in GHL isn't pushed —
+ * we re-pull on demand to fix stale due dates / completion).
+ */
+export async function getContactTasks(
+  locationId: string,
+  contactId: string,
+): Promise<GhlTask[]> {
+  const raw = await ghlFetch<{ tasks?: GhlTask[] }>(
+    locationId,
+    `/contacts/${encodeURIComponent(contactId)}/tasks`,
+  );
+  return raw.tasks ?? [];
+}
+
 /** Mark a GHL native task completed / reopened. */
 export async function completeGhlTask(
   locationId: string,

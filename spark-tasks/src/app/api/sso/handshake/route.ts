@@ -47,8 +47,14 @@ export async function POST(req: Request) {
     httpOnly: true,
     secure: true,
     // The app renders inside a cross-site GHL iframe, so the session cookie
-    // must be SameSite=None to be sent at all.
+    // must be SameSite=None to be sent at all. `partitioned` (CHIPS) is
+    // required on top of that: with Chrome's third-party-cookie phase-out, a
+    // non-partitioned SameSite=None cookie is blocked in the cross-site iframe,
+    // so the session never reaches the API and every query returns no_session
+    // (the module loads but "won't open"). Partitioned keys the cookie to the
+    // GHL top-level site, which browsers allow.
     sameSite: "none",
+    partitioned: true,
     path: "/",
     maxAge,
   });
@@ -62,6 +68,7 @@ export async function POST(req: Request) {
     httpOnly: true,
     secure: true,
     sameSite: "none",
+    partitioned: true,
     path: "/api/crm-notify",
     maxAge: notify.maxAge,
   });

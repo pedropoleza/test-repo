@@ -15,12 +15,14 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
 function authorized(req: NextRequest): boolean {
-  const secret = process.env.CRON_SECRET;
-  if (!secret) return false;
-  return (
-    req.headers.get("authorization") === `Bearer ${secret}` ||
-    req.nextUrl.searchParams.get("key") === secret
+  // CRON_SECRET for Vercel Cron; MIGRATE_SECRET for manual/admin runs.
+  const secrets = [process.env.CRON_SECRET, process.env.MIGRATE_SECRET].filter(
+    (s): s is string => !!s,
   );
+  if (!secrets.length) return false;
+  const auth = req.headers.get("authorization");
+  const key = req.nextUrl.searchParams.get("key");
+  return secrets.some((s) => auth === `Bearer ${s}` || key === s);
 }
 
 export async function GET(req: NextRequest) {
